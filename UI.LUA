@@ -125,6 +125,24 @@ function Library.init(config)
     refreshScale()
     Camera:GetPropertyChangedSignal("ViewportSize"):Connect(refreshScale)
 
+    -- Límite real de tamaño: cualquier valor que llegue por SetSize o por
+    -- el handle de resize queda encajado dentro de esto automáticamente,
+    -- sin que cada lugar que cambie el tamaño tenga que repetir el clamp.
+    local sizeConstraint = Instance.new("UISizeConstraint")
+    sizeConstraint.MinSize = Vector2.new(self.__minWidth, self.__minHeight)
+    sizeConstraint.Parent = scaleFrame
+    self.__sizeConstraint = sizeConstraint
+
+    local function refreshMaxSize()
+        local vp = Camera.ViewportSize
+        sizeConstraint.MaxSize = Vector2.new(
+            math.max(self.__minWidth, vp.X - 20),
+            math.max(self.__minHeight, vp.Y - 20)
+        )
+    end
+    refreshMaxSize()
+    Camera:GetPropertyChangedSignal("ViewportSize"):Connect(refreshMaxSize)
+
     -- --- header ---
     local header = Instance.new("Frame")
     header.Name = "Header"
@@ -193,12 +211,21 @@ function Library.init(config)
     end)
 
     -- --- contenedor de pestañas (con íconos) ---
-    local tabBar = Instance.new("Frame")
+    -- ScrollingFrame + AutomaticCanvasSize: si en una ventana baja caben 5
+    -- íconos y en otra más baja no caben los 8, hace scroll en vez de
+    -- salirse o encimarse. Pase lo que pase con el tamaño, los íconos
+    -- siempre quedan accesibles.
+    local tabBar = Instance.new("ScrollingFrame")
     tabBar.Name = "TabBar"
     tabBar.Size = UDim2.new(0, 46, 1, -44)
     tabBar.Position = UDim2.new(0, 0, 0, 44)
     tabBar.BackgroundColor3 = Color3.fromRGB(13, 13, 13)
     tabBar.BorderSizePixel = 0
+    tabBar.ScrollBarThickness = 2
+    tabBar.ScrollBarImageColor3 = Color3.fromRGB(70, 70, 70)
+    tabBar.ScrollingDirection = Enum.ScrollingDirection.Y
+    tabBar.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    tabBar.CanvasSize = UDim2.new(0, 0, 0, 0)
     tabBar.ZIndex = 2
     tabBar.Parent = scaleFrame
 
@@ -215,14 +242,38 @@ function Library.init(config)
     self.__tabBar = tabBar
 
     -- --- contenedor de contenido (donde cada pestaña pone sus controles) ---
-    local content = Instance.new("Frame")
+    -- Igual que arriba: AutomaticCanvasSize acomoda lo que cada pestaña
+    -- vaya metiendo (toggles, sliders, etc) uno debajo del otro, y si no
+    -- caben en el alto actual de la ventana, hace scroll en vez de que se
+    -- encimen o se corten.
+    local content = Instance.new("ScrollingFrame")
     content.Name = "Content"
     content.Size = UDim2.new(1, -46, 1, -44)
     content.Position = UDim2.new(0, 46, 0, 44)
     content.BackgroundTransparency = 1
+    content.BorderSizePixel = 0
+    content.ScrollBarThickness = 3
+    content.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 80)
+    content.ScrollingDirection = Enum.ScrollingDirection.Y
+    content.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    content.CanvasSize = UDim2.new(0, 0, 0, 0)
     content.ZIndex = 2
     content.Parent = scaleFrame
+
+    local contentLayout = Instance.new("UIListLayout")
+    contentLayout.Padding = UDim.new(0, 8)
+    contentLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    contentLayout.Parent = content
+
+    local contentPadding = Instance.new("UIPadding")
+    contentPadding.PaddingTop = UDim.new(0, 10)
+    contentPadding.PaddingLeft = UDim.new(0, 10)
+    contentPadding.PaddingRight = UDim.new(0, 15)
+    contentPadding.PaddingBottom = UDim.new(0, 15)
+    contentPadding.Parent = content
+
     self.__content = content
+    self.__contentLayout = contentLayout
 
     -- ------------------------------------------------------------------
     -- arrastre (mouse + touch)
@@ -310,9 +361,12 @@ function Library.init(config)
                 return
             end
             local delta = (input.Position - resizeStart) / uiScale.Scale
+            -- Sin clamp manual aquí: UISizeConstraint ya encaja el resultado
+            -- dentro de MinSize/MaxSize, así que el handle y SetSize nunca
+            -- quedan desincronizados sobre cuál es el límite real.
             scaleFrame.Size = UDim2.new(
-                0, math.max(self.__minWidth, sizeStart.X.Offset + delta.X),
-                0, math.max(self.__minHeight, sizeStart.Y.Offset + delta.Y)
+                0, sizeStart.X.Offset + delta.X,
+                0, sizeStart.Y.Offset + delta.Y
             )
         end)
     end
@@ -329,8 +383,9 @@ end
 -- ======================================================================
 
 function Library:SetSize(width, height, animate)
-    width = math.max(self.__minWidth, width)
-    height = math.max(self.__minHeight, height)
+    -- Sin clamp manual: UISizeConstraint ya encaja cualquier valor dentro
+    -- de MinSize/MaxSize (ver init). Pedir un tamaño absurdo no rompe nada,
+    -- simplemente queda el más cercano permitido.
     local goal = UDim2.new(0, width, 0, height)
     if animate == false then
         self.__main.Size = goal
@@ -346,13 +401,17 @@ end
 function Library:ToggleMinimize()
     self.__minimized = not self.__minimized
     if self.__minimized then
+        -- Guarda el tamaño que tenía la ventana en ese momento (sea cual
+        -- sea), para devolverlo exacto al restaurar en vez de un alto fijo.
+        self.__preMinimizeSize = self.__main.Size
         self.__content.Visible = false
         self.__tabBar.Visible = false
         tween(self.__main, { Size = UDim2.new(0, self.__main.Size.X.Offset, 0, 44) }, 0.2)
     else
         self.__content.Visible = true
         self.__tabBar.Visible = true
-        tween(self.__main, { Size = UDim2.new(0, self.__main.Size.X.Offset, 0, math.max(self.__minHeight, 280)) }, 0.2)
+        tween(self.__main, self.__preMinimizeSize and { Size = self.__preMinimizeSize }
+            or { Size = UDim2.new(0, self.__main.Size.X.Offset, 0, math.max(self.__minHeight, 280)) }, 0.2)
     end
 end
 
